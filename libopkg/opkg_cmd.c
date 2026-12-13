@@ -526,67 +526,87 @@ static void restore_snapshot_files(struct restore_entry *entry)
  * The image's database and symlink are authoritative, so nothing is
  * rewritten here.
  */
-static void restore_alternatives(struct restore_entry *entry,
-                                 int *restored, int *unsupported)
+static int restore_alternatives(struct restore_entry *entry,
+                                int *restored, int *unsupported)
 {
     char *postinst_path = NULL;
     FILE *fp;
     char line[4096];
+    int r = 0;
 
     sprintf_alloc(&postinst_path, "%s/%s.postinst", entry->info_dir,
                   entry->name);
     if (!postinst_path)
-        return;
+        return 0;
     fp = fopen(postinst_path, "r");
     free(postinst_path);
-    if (!fp)
-        return;
+    if (!fp) {
+        if (opkg_config->noaction)
+            opkg_msg(NOTICE,
+                     "%s: its postinst is whiteout-hidden and noaction mode "
+                     "does not unhide it; the alternatives restore is omitted "
+                     "from the plan\n", entry->name);
+        return 0;
+    }
 
-    while (fgets(line, sizeof(line), fp)) {
+    while (r == 0 && fgets(line, sizeof(line), fp)) {
         char *argv[8];
-        char *p;
+        char *p = line;
         const char *paths[2];
         size_t npaths = 0;
-        const char *link = NULL, *altname = NULL;
-        int argc = 0, i;
+        const char *link, *altname;
+        int argc = 0;
+        int one_restored = 0, one_unsupported = 0;
 
-        if (!strstr(line, "update-alternatives") ||
-                !strstr(line, "--install"))
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '#' || *p == '\0')
             continue;
         /*
-         * Only the literal form the image writes; variable expansions and
-         * line continuations are not safely interpretable here.
+         * Only the literal command form the image writes; variable
+         * expansions, quoting and line continuations are not safely
+         * interpretable here.
          */
-        if (strchr(line, '$') || strchr(line, '`') || strchr(line, '\\'))
+        if (strchr(p, '$') || strchr(p, '`') || strchr(p, '\\') ||
+                strchr(p, '"') || strchr(p, '\''))
             continue;
-        for (p = strtok(line, " \t\r\n"); p && argc < 8;
+        for (p = strtok(p, " \t\r\n"); p && argc < 8;
                 p = strtok(NULL, " \t\r\n"))
             argv[argc++] = p;
-        for (i = 0; i < argc; i++)
-            if (strcmp(argv[i], "--install") == 0) {
-                if (i + 2 < argc) {
-                    link = argv[i + 1];
-                    altname = argv[i + 2];
-                }
-                break;
-            }
-        if (!link || !altname || link[0] != '/' || altname[0] == '/' ||
-                strchr(link, '"') || strchr(altname, '"'))
+        if (argc < 5)
+            continue;
+        /* Anchor on the command, not on a comment or an echoed string. */
+        if (strcmp(argv[0], "update-alternatives") != 0 &&
+                !(strlen(argv[0]) > strlen("/update-alternatives") &&
+                  strcmp(argv[0] + strlen(argv[0]) -
+                         strlen("/update-alternatives"),
+                         "/update-alternatives") == 0))
+            continue;
+        if (strcmp(argv[1], "--install") != 0)
+            continue;
+        link = argv[2];
+        altname = argv[3];
+        if (link[0] != '/' || altname[0] == '/')
             continue;
         paths[npaths++] = link;
         {
             char *db_path = NULL;
 
             sprintf_alloc(&db_path, "/usr/lib/opkg/alternatives/%s", altname);
-            if (db_path) {
-                paths[npaths++] = db_path;
-                ovl_restore_whiteouts(paths, npaths, opkg_config->noaction,
-                                      restored, unsupported);
-                free(db_path);
-            }
+            if (!db_path)
+                continue;
+            paths[npaths++] = db_path;
+            r = ovl_restore_whiteouts(paths, npaths, opkg_config->noaction,
+                                      &one_restored, &one_unsupported);
+            free(db_path);
+        }
+        if (r == 0) {
+            *restored += one_restored;
+            *unsupported |= one_unsupported;
         }
     }
     fclose(fp);
+    return r;
 }
 
 /*
@@ -640,7 +660,7 @@ static int restore_heal_entry(struct restore_entry *entry, int meta_count,
         }
 
     if (r == 0)
-        restore_alternatives(entry, &part_restored, &part_unsupported);
+        r = restore_alternatives(entry, &part_restored, &part_unsupported);
 
     if (r != 0) {
         opkg_msg(ERROR, "Failed to restore the base image files for %s\n",
