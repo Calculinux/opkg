@@ -21,6 +21,7 @@
 #include "config.h"
 
 #include <stdio.h>
+#include <string.h>
 #include <dirent.h>
 #include <glob.h>
 #include <fnmatch.h>
@@ -516,6 +517,79 @@ static void restore_snapshot_files(struct restore_entry *entry)
 }
 
 /*
+ * Base image packages can create update-alternatives links and their
+ * /usr/lib/opkg/alternatives/<name> database entries from the postinst.
+ * Neither path is in the package's .list, so a plain opkg remove leaves
+ * whiteouts over them that the file/metadata pass does not see (this is how
+ * login, su and sed disappeared on a real device). Lift those whiteouts
+ * using the update-alternatives --install lines in the restored postinst.
+ * The image's database and symlink are authoritative, so nothing is
+ * rewritten here.
+ */
+static void restore_alternatives(struct restore_entry *entry,
+                                 int *restored, int *unsupported)
+{
+    char *postinst_path = NULL;
+    FILE *fp;
+    char line[4096];
+
+    sprintf_alloc(&postinst_path, "%s/%s.postinst", entry->info_dir,
+                  entry->name);
+    if (!postinst_path)
+        return;
+    fp = fopen(postinst_path, "r");
+    free(postinst_path);
+    if (!fp)
+        return;
+
+    while (fgets(line, sizeof(line), fp)) {
+        char *argv[8];
+        char *p;
+        const char *paths[2];
+        size_t npaths = 0;
+        const char *link = NULL, *altname = NULL;
+        int argc = 0, i;
+
+        if (!strstr(line, "update-alternatives") ||
+                !strstr(line, "--install"))
+            continue;
+        /*
+         * Only the literal form the image writes; variable expansions and
+         * line continuations are not safely interpretable here.
+         */
+        if (strchr(line, '$') || strchr(line, '`') || strchr(line, '\\'))
+            continue;
+        for (p = strtok(line, " \t\r\n"); p && argc < 8;
+                p = strtok(NULL, " \t\r\n"))
+            argv[argc++] = p;
+        for (i = 0; i < argc; i++)
+            if (strcmp(argv[i], "--install") == 0) {
+                if (i + 2 < argc) {
+                    link = argv[i + 1];
+                    altname = argv[i + 2];
+                }
+                break;
+            }
+        if (!link || !altname || link[0] != '/' || altname[0] == '/' ||
+                strchr(link, '"') || strchr(altname, '"'))
+            continue;
+        paths[npaths++] = link;
+        {
+            char *db_path = NULL;
+
+            sprintf_alloc(&db_path, "/usr/lib/opkg/alternatives/%s", altname);
+            if (db_path) {
+                paths[npaths++] = db_path;
+                ovl_restore_whiteouts(paths, npaths, opkg_config->noaction,
+                                      restored, unsupported);
+                free(db_path);
+            }
+        }
+    }
+    fclose(fp);
+}
+
+/*
  * Remove the whiteouts left by the package's removal over base image files
  * and metadata, and drop the overlay's record of the package so the image
  * status file becomes authoritative again.
@@ -564,6 +638,9 @@ static int restore_heal_entry(struct restore_entry *entry, int meta_count,
             if (r != 0)
                 break;
         }
+
+    if (r == 0)
+        restore_alternatives(entry, &part_restored, &part_unsupported);
 
     if (r != 0) {
         opkg_msg(ERROR, "Failed to restore the base image files for %s\n",
