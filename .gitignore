@@ -25,3 +25,7 @@ __pycache__
 
 # scripts/make-dist.sh files
 /dist
+
+# Editor and agent scratch
+/.vscode/
+/.claude/

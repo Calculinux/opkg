@@ -7,6 +7,20 @@ For a historic list of changes from when the project was called "Ipkg", see the 
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-14
+
+Restore the alternative links and alternatives database entries that a
+previous flash left whiteout-hidden.
+
+### Fixed
+
+- `opkg restore` now also unshadows the `update-alternatives` link and the
+  `/usr/lib/opkg/alternatives/<name>` record for every package it restores,
+  by reading the package's literal `update-alternatives --install` postinst
+  line. A whiteout-hidden postinst is reported in `--noaction` mode instead
+  of being silently dropped from the plan. Previously a package could be
+  reported as restored while its `hwclock`-style link stayed invisible.
+
 ## [0.9.2] - 2026-10-15
 
 Restore hardening: `opkg restore` now surfaces - and, with `--purge`,
